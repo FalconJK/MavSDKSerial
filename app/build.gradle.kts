@@ -19,6 +19,9 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+
+
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -29,12 +32,14 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
     }
     buildFeatures {
         compose = true
     }
+
+
 }
 
 dependencies {
@@ -55,5 +60,15 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.test.manifest)
 
     // Third Lib
+
+    // USB Serial
     implementation("com.github.mik3y:usb-serial-for-android:3.9.0")
+
+    // MAVSDK
+    implementation("io.mavsdk:mavsdk:3.0.0")
+    implementation("io.mavsdk:mavsdk-server:3.0.0")
+
+    // RxJava (MAVSDK 需要)
+    implementation("io.reactivex.rxjava2:rxjava:2.2.21")
+    implementation("io.reactivex.rxjava2:rxandroid:2.1.1")
 }

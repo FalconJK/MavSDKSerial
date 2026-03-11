@@ -9,36 +9,101 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.falconjk.mavsdkserial.ui.theme.MavSDKSerialTheme
+import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
-import com.hoho.android.usbserial.util.SerialInputOutputManager
+import io.mavsdk.MavsdkEventQueue
+import io.mavsdk.System
+import io.mavsdk.mavsdkserver.MavsdkServer
+import io.reactivex.Completable
+import io.reactivex.Single
+import io.reactivex.android.schedulers.AndroidSchedulers
+import io.reactivex.disposables.CompositeDisposable
+import io.reactivex.schedulers.Schedulers
 import java.io.IOException
 
-class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
+data class SerialParameters(
+    val baudRate: Int = 57600,
+    val dataBits: Int = 8,
+    val stopBits: Int = UsbSerialPort.STOPBITS_1,
+    val parity: Int = UsbSerialPort.PARITY_NONE
+)
+
+data class UsbDeviceInfo(
+    val device: UsbDevice?,
+    val driver: UsbSerialDriver?,
+    val name: String,
+    val vid: String,
+    val pid: String
+)
+
+class MainActivity : ComponentActivity() {
 
     private var usbSerialPort: UsbSerialPort? = null
-    private var usbIoManager: SerialInputOutputManager? = null
     private lateinit var usbManager: UsbManager
 
+    // UDP Bridge
+    private var udpBridge: UsbSerialToUdpBridge? = null
+
+    // MAVSDK
+    private var mavsdkServer: MavsdkServer? = null
+    private var drone: System? = null
+    private val compositeDisposable = CompositeDisposable()
+
+    // UI 狀態
     private var connectionStatus by mutableStateOf("未連接")
     private var receivedData by mutableStateOf("")
-    private var deviceInfo by mutableStateOf("無設備")
+    private var availableDevices by mutableStateOf<List<UsbDeviceInfo>>(emptyList())
+    private var selectedDevice by mutableStateOf<UsbDeviceInfo?>(null)
+    private var serialParams by mutableStateOf(SerialParameters())
+    private var telemetryInfo by mutableStateOf("等待連接...")
+    private var mavsdkStatus by mutableStateOf("MAVSDK 未啟動")
 
     companion object {
-        private const val WRITE_WAIT_MILLIS = 2000
+        private const val TAG = "MainActivity"
         private const val ACTION_USB_PERMISSION = "com.falconjk.mavsdkserial.USB_PERMISSION"
+
+        // UDP 端口配置
+        private const val LOCAL_UDP_PORT = 14540      // Bridge 監聽端口
+        private const val MAVSDK_SERVER_PORT = 14550  // MAVSDK Server 端口
     }
 
     private val usbPermissionReceiver = object : BroadcastReceiver() {
@@ -53,7 +118,13 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
                     }
 
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                        device?.let { connectToDevice(it) }
+                        device?.let {
+                            selectedDevice?.let { deviceInfo ->
+                                if (deviceInfo.device?.deviceName == device.deviceName) {
+                                    connectToDevice(deviceInfo)
+                                }
+                            }
+                        }
                     } else {
                         connectionStatus = "權限被拒絕"
                     }
@@ -66,13 +137,16 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        usbManager = getSystemService(Context.USB_SERVICE) as UsbManager
+        usbManager = getSystemService(USB_SERVICE) as UsbManager
 
         // 註冊 USB 權限廣播接收器
         val filter = IntentFilter(ACTION_USB_PERMISSION)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(usbPermissionReceiver, filter, RECEIVER_NOT_EXPORTED)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            registerReceiver(usbPermissionReceiver, filter, RECEIVER_NOT_EXPORTED)
         } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(usbPermissionReceiver, filter)
         }
 
@@ -82,16 +156,31 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
                     UsbSerialScreen(
                         modifier = Modifier.padding(innerPadding),
                         connectionStatus = connectionStatus,
-                        deviceInfo = deviceInfo,
                         receivedData = receivedData,
-                        onConnect = { findAndConnectDevice() },
+                        availableDevices = availableDevices,
+                        selectedDevice = selectedDevice,
+                        serialParams = serialParams,
+                        telemetryInfo = telemetryInfo,
+                        mavsdkStatus = mavsdkStatus,
+                        onRefreshDevices = { refreshDeviceList() },
+                        onSelectDevice = { selectedDevice = it },
+                        onUpdateParams = { serialParams = it },
+                        onConnect = { connectToSelectedDevice() },
                         onDisconnect = { disconnect() },
                         onSend = { message -> sendData(message) },
-                        onClear = { receivedData = "" }
+                        onClear = { receivedData = "" },
+                        onArm = { armVehicle() },
+                        onDisarm = { disarmVehicle() },
+                        onTakeoff = { takeoff() },
+                        onLand = { land() },
+                        onClearTelemetry = { telemetryInfo = "等待連接..." }
                     )
                 }
             }
         }
+
+        // 初始掃描設備
+        refreshDeviceList()
 
         // 處理 USB 設備插入
         handleUsbIntent(intent)
@@ -104,28 +193,40 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
 
     private fun handleUsbIntent(intent: Intent) {
         if (UsbManager.ACTION_USB_DEVICE_ATTACHED == intent.action) {
-            findAndConnectDevice()
+            refreshDeviceList()
         }
     }
 
-    private fun findAndConnectDevice() {
-        val availableDrivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
+    private fun refreshDeviceList() {
+        val drivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
 
-        if (availableDrivers.isEmpty()) {
-            connectionStatus = "未找到 USB 設備"
-            deviceInfo = "無設備"
+        availableDevices = drivers.map { driver ->
+            val device = driver.device
+            UsbDeviceInfo(
+                device = device,
+                driver = driver,
+                name = device.deviceName,
+                vid = String.format("0x%04X", device.vendorId),
+                pid = String.format("0x%04X", device.productId)
+            )
+        }
+
+        connectionStatus = if (availableDevices.isEmpty()) {
+            "未找到 USB 設備"
+        } else {
+            "找到 ${availableDevices.size} 個設備"
+        }
+    }
+
+    private fun connectToSelectedDevice() {
+        val deviceInfo = selectedDevice
+        if (deviceInfo == null) {
+            connectionStatus = "請先選擇設備"
             return
         }
 
-        val driver = availableDrivers[0]
-        val device = driver.device
-
-        deviceInfo = "設備: ${device.deviceName}\n" +
-                "VID: ${String.format("0x%04X", device.vendorId)}\n" +
-                "PID: ${String.format("0x%04X", device.productId)}"
-
-        if (usbManager.hasPermission(device)) {
-            connectToDevice(device)
+        if (usbManager.hasPermission(deviceInfo.device)) {
+            connectToDevice(deviceInfo)
         } else {
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_MUTABLE
@@ -138,48 +239,309 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
                 Intent(ACTION_USB_PERMISSION),
                 flags
             )
-            usbManager.requestPermission(device, permissionIntent)
+            usbManager.requestPermission(deviceInfo.device, permissionIntent)
             connectionStatus = "請求權限中..."
         }
     }
 
-    private fun connectToDevice(device: UsbDevice) {
-        val availableDrivers = UsbSerialProber.getDefaultProber().findAllDrivers(usbManager)
-        val driver = availableDrivers.find { it.device.deviceName == device.deviceName } ?: return
-
-        val connection = usbManager.openDevice(driver.device)
+    private fun connectToDevice(deviceInfo: UsbDeviceInfo) {
+        val connection = usbManager.openDevice(deviceInfo.device)
         if (connection == null) {
             connectionStatus = "無法開啟設備連接"
             return
         }
 
         try {
-            usbSerialPort = driver.ports[0]
+            usbSerialPort = deviceInfo.driver?.ports?.get(0)
             usbSerialPort?.open(connection)
-            usbSerialPort?.setParameters(115200, 8, UsbSerialPort.STOPBITS_1, UsbSerialPort.PARITY_NONE)
+            usbSerialPort?.setParameters(
+                serialParams.baudRate,
+                serialParams.dataBits,
+                serialParams.stopBits,
+                serialParams.parity
+            )
 
-            // 啟動 IO 管理器
-            usbIoManager = SerialInputOutputManager(usbSerialPort, this)
-            usbIoManager?.start()
+            // 啟動 UDP Bridge
+            usbSerialPort?.let { port ->
+                udpBridge = UsbSerialToUdpBridge(
+                    usbSerialPort = port,
+                    localUdpPort = LOCAL_UDP_PORT,
+                    remoteUdpPort = MAVSDK_SERVER_PORT,
+                    remoteHost = "127.0.0.1"
+                )
+                udpBridge?.start()
+            }
 
-            connectionStatus = "已連接 (115200 8N1)"
+            val parityStr = when (serialParams.parity) {
+                UsbSerialPort.PARITY_NONE -> "N"
+                UsbSerialPort.PARITY_ODD -> "O"
+                UsbSerialPort.PARITY_EVEN -> "E"
+                else -> "?"
+            }
+            connectionStatus = "已連接 (${serialParams.baudRate} ${serialParams.dataBits}${parityStr}1)"
+            receivedData += "USB Serial 已連接\n"
+            receivedData += "UDP Bridge 已啟動 (Port: $LOCAL_UDP_PORT)\n"
+
+            // 啟動 MAVSDK
+            initMavsdk()
+
         } catch (e: IOException) {
             connectionStatus = "連接失敗: ${e.message}"
             disconnect()
         }
     }
 
-    private fun disconnect() {
-        usbIoManager?.stop()
-        usbIoManager = null
+    /**
+     * 使用 MavsdkEventQueue 初始化 MAVSDK (官方推薦方式)
+     */
+    private fun initMavsdk() {
+        mavsdkStatus = "MAVSDK 啟動中..."
+        receivedData += "正在啟動 MAVSDK Server...\n"
 
-        try {
-            usbSerialPort?.close()
-        } catch (ignored: IOException) {
+        mavsdkServer = MavsdkServer()
+
+
+        // 使用 MavsdkEventQueue.executor() 運行 MavsdkServer (官方推薦)
+        MavsdkEventQueue.executor().execute {
+            try {
+                Log.i(TAG, "Creating MavsdkServer...")
+
+//                 運行 Server (這會阻塞直到發現系統)
+                val systemAddress = "udp://:$MAVSDK_SERVER_PORT"
+                Log.i(TAG, "Starting MavsdkServer with address: $systemAddress")
+
+                val serverPort = mavsdkServer?.run(systemAddress, 50051)
+
+                if (serverPort != null && serverPort > 0) {
+                    Log.i(TAG, "MavsdkServer started on gRPC port: $serverPort")
+
+                    // 切換到主線程更新 UI
+                    runOnUiThread {
+                        mavsdkStatus = "MAVSDK Server 運行中 (gRPC: $serverPort)"
+                        receivedData += "MAVSDK Server 已啟動 (gRPC Port: $serverPort)\n"
+                        receivedData += "監聽 MAVLink: udp://:$MAVSDK_SERVER_PORT\n"
+                    }
+
+                    // 創建 MAVSDK System 並訂閱遙測
+                    createMavsdkSystemAndSubscribe(serverPort)
+                } else {
+                    Log.e(TAG, "MavsdkServer returned invalid port: $serverPort")
+                    runOnUiThread {
+                        mavsdkStatus = "MAVSDK Server 啟動失敗"
+                        receivedData += "❌ MAVSDK Server 返回無效端口\n"
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "MAVSDK init failed", e)
+                runOnUiThread {
+                    mavsdkStatus = "MAVSDK 錯誤: ${e.message}"
+                    receivedData += "❌ MAVSDK 啟動失敗: ${e.message}\n"
+                }
+            }
         }
-        usbSerialPort = null
+    }
 
-        connectionStatus = "已斷開連接"
+    /**
+     * 創建 MAVSDK System 並開始訂閱遙測數據
+     */
+    private fun createMavsdkSystemAndSubscribe(serverPort: Int) {
+        val systemDisposable = Single.fromCallable {
+            Log.i(TAG, "Creating MAVSDK System...")
+            // 創建 MAVSDK System 連接到 gRPC Server
+            System("127.0.0.1", serverPort)
+        }
+            .subscribeOn(Schedulers.io())
+            .observeOn(AndroidSchedulers.mainThread())
+            .subscribe({ system ->
+                drone = system
+                receivedData += "MAVSDK System 已創建\n"
+                Log.i(TAG, "MAVSDK System created successfully")
+
+                // 開始監聽遙測數據
+                startTelemetrySubscriptions()
+            }, { error ->
+                Log.e(TAG, "Failed to create MAVSDK System", error)
+                mavsdkStatus = "System 創建失敗: ${error.message}"
+                receivedData += "❌ System 創建失敗: ${error.message}\n"
+            })
+
+        compositeDisposable.add(systemDisposable)
+    }
+
+    /**
+     * 訂閱所有遙測數據流
+     */
+    private fun startTelemetrySubscriptions() {
+        drone?.let { system ->
+            Log.i(TAG, "Starting telemetry subscriptions...")
+
+            // 訂閱連接狀態
+            val connectionStateDisposable = system.core.connectionState
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ state ->
+                    mavsdkStatus = if (state.isConnected) {
+                        Log.i(TAG, "Connected to flight controller")
+                        "✅ 已連接到飛控"
+                    } else {
+                        Log.i(TAG, "Waiting for flight controller connection...")
+                        "⏳ 等待飛控連接..."
+                    }
+                }, { error ->
+                    Log.e(TAG, "Connection state error", error)
+                })
+            compositeDisposable.add(connectionStateDisposable)
+
+            // 訂閱位置
+            val positionDisposable = system.telemetry.position
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ position ->
+                    telemetryInfo = """
+                        📍 位置資訊
+                        緯度: ${"%.6f".format(position.latitudeDeg)}°
+                        經度: ${"%.6f".format(position.longitudeDeg)}°
+                        絕對高度: ${"%.1f".format(position.absoluteAltitudeM)} m
+                        相對高度: ${"%.1f".format(position.relativeAltitudeM)} m
+                    """.trimIndent()
+                }, { error ->
+                    Log.e(TAG, "Position error", error)
+                })
+            compositeDisposable.add(positionDisposable)
+
+            // 訂閱電池狀態
+            val batteryDisposable = system.telemetry.battery
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ battery ->
+                    telemetryInfo += "\n\n🔋 電池: ${"%.0f".format(battery.remainingPercent * 100)}%"
+                    telemetryInfo += "\n電壓: ${"%.2f".format(battery.voltageV)} V"
+                }, { error ->
+                    Log.e(TAG, "Battery error", error)
+                })
+            compositeDisposable.add(batteryDisposable)
+
+            // 訂閱飛行模式
+            val flightModeDisposable = system.telemetry.flightMode
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ flightMode ->
+                    telemetryInfo += "\n\n✈️ 飛行模式: $flightMode"
+                }, { error ->
+                    Log.e(TAG, "Flight mode error", error)
+                })
+            compositeDisposable.add(flightModeDisposable)
+
+            // 訂閱 Armed 狀態
+            val armedDisposable = system.telemetry.armed
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ armed ->
+                    telemetryInfo += "\n🔐 Armed: ${if (armed) "是" else "否"}"
+                }, { error ->
+                    Log.e(TAG, "Armed error", error)
+                })
+            compositeDisposable.add(armedDisposable)
+
+            // 訂閱 GPS 資訊
+            val gpsInfoDisposable = system.telemetry.gpsInfo
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ gpsInfo ->
+                    telemetryInfo += "\n\n🛰️ GPS: ${gpsInfo.numSatellites} 顆衛星"
+                    telemetryInfo += "\nFix: ${gpsInfo.fixType}"
+                }, { error ->
+                    Log.e(TAG, "GPS info error", error)
+                })
+            compositeDisposable.add(gpsInfoDisposable)
+
+            // 訂閱姿態
+            val attitudeDisposable = system.telemetry.attitudeEuler
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ attitude ->
+                    telemetryInfo += "\n\n🎯 姿態"
+                    telemetryInfo += "\nRoll: ${"%.1f".format(attitude.rollDeg)}°"
+                    telemetryInfo += "\nPitch: ${"%.1f".format(attitude.pitchDeg)}°"
+                    telemetryInfo += "\nYaw: ${"%.1f".format(attitude.yawDeg)}°"
+                }, { error ->
+                    Log.e(TAG, "Attitude error", error)
+                })
+            compositeDisposable.add(attitudeDisposable)
+
+            // 訂閱速度
+            val velocityDisposable = system.telemetry.velocityNed
+                .subscribeOn(Schedulers.io())
+                .observeOn(AndroidSchedulers.mainThread())
+                .subscribe({ velocity ->
+                    val groundSpeed = kotlin.math.sqrt(
+                        velocity.northMS * velocity.northMS +
+                                velocity.eastMS * velocity.eastMS
+                    )
+                    telemetryInfo += "\n\n🚀 速度"
+                    telemetryInfo += "\n地速: ${"%.1f".format(groundSpeed)} m/s"
+                    telemetryInfo += "\n垂直: ${"%.1f".format(-velocity.downMS)} m/s"
+                }, { error ->
+                    Log.e(TAG, "Velocity error", error)
+                })
+            compositeDisposable.add(velocityDisposable)
+        }
+    }
+
+    // ========== 飛控控制命令 ==========
+
+    private fun armVehicle() {
+        drone?.action?.arm()
+            ?.subscribeOn(Schedulers.io())
+            ?.observeOn(AndroidSchedulers.mainThread())
+            ?.subscribe({
+                receivedData += "✅ ARM 命令已發送\n"
+                Log.i(TAG, "ARM command sent")
+            }, { error ->
+                receivedData += "❌ ARM 失敗: ${error.message}\n"
+                Log.e(TAG, "ARM failed", error)
+            })?.let { compositeDisposable.add(it) }
+    }
+
+    private fun disarmVehicle() {
+        drone?.action?.disarm()
+            ?.subscribeOn(Schedulers.io())
+            ?.observeOn(AndroidSchedulers.mainThread())
+            ?.subscribe({
+                receivedData += "✅ DISARM 命令已發送\n"
+                Log.i(TAG, "DISARM command sent")
+            }, { error ->
+                receivedData += "❌ DISARM 失敗: ${error.message}\n"
+                Log.e(TAG, "DISARM failed", error)
+            })?.let { compositeDisposable.add(it) }
+    }
+
+    private fun takeoff() {
+        // 先設置起飛高度，再起飛
+        drone?.action?.setTakeoffAltitude(2.5f)
+            ?.andThen(drone?.action?.takeoff() ?: Completable.error(RuntimeException("System not available")))
+            ?.subscribeOn(Schedulers.io())
+            ?.observeOn(AndroidSchedulers.mainThread())
+            ?.subscribe({
+                receivedData += "✅ TAKEOFF 命令已發送 (高度: 2.5m)\n"
+                Log.i(TAG, "TAKEOFF command sent")
+            }, { error ->
+                receivedData += "❌ TAKEOFF 失敗: ${error.message}\n"
+                Log.e(TAG, "TAKEOFF failed", error)
+            })?.let { compositeDisposable.add(it) }
+    }
+
+    private fun land() {
+        drone?.action?.land()
+            ?.subscribeOn(Schedulers.io())
+            ?.observeOn(AndroidSchedulers.mainThread())
+            ?.subscribe({
+                receivedData += "✅ LAND 命令已發送\n"
+                Log.i(TAG, "LAND command sent")
+            }, { error ->
+                receivedData += "❌ LAND 失敗: ${error.message}\n"
+                Log.e(TAG, "LAND failed", error)
+            })?.let { compositeDisposable.add(it) }
     }
 
     private fun sendData(message: String) {
@@ -188,62 +550,149 @@ class MainActivity : ComponentActivity(), SerialInputOutputManager.Listener {
             return
         }
 
-        try {
+        val sendDisposable = Single.fromCallable {
             val data = message.toByteArray()
-            usbSerialPort?.write(data, WRITE_WAIT_MILLIS)
-            receivedData += "發送: $message\n"
-        } catch (e: IOException) {
-            connectionStatus = "發送失敗: ${e.message}"
+            usbSerialPort?.write(data, 2000)
+            message
         }
+            .subscribeOn(Schedulers.io())
+            .observeOn(AndroidSchedulers.mainThread())
+            .subscribe({ msg ->
+                receivedData += "發送: $msg\n"
+            }, { error ->
+                connectionStatus = "發送失敗: ${error.message}"
+            })
+
+        compositeDisposable.add(sendDisposable)
     }
 
-    // SerialInputOutputManager.Listener 實現
-    override fun onNewData(data: ByteArray) {
-        runOnUiThread {
-            receivedData += "接收: ${String(data)}\n"
-        }
-    }
+    private fun disconnect() {
+        Log.i(TAG, "Disconnecting...")
 
-    override fun onRunError(e: Exception) {
-        runOnUiThread {
-            connectionStatus = "錯誤: ${e.message}"
+        // 清理所有訂閱
+        compositeDisposable.clear()
+
+        // 使用 MavsdkEventQueue 停止 Server
+        MavsdkEventQueue.executor().execute {
+            try {
+                drone?.dispose()
+                drone = null
+
+                mavsdkServer?.stop()
+                mavsdkServer = null
+
+                Log.i(TAG, "MAVSDK stopped")
+            } catch (e: Exception) {
+                Log.e(TAG, "Error stopping MAVSDK", e)
+            }
         }
+
+        // 停止 UDP Bridge
+        udpBridge?.stop()
+        udpBridge = null
+
+        // 關閉 USB Serial
+        try {
+            usbSerialPort?.close()
+        } catch (ignored: IOException) {
+        }
+        usbSerialPort = null
+
+        connectionStatus = "已斷開連接"
+        mavsdkStatus = "MAVSDK 未啟動"
+        telemetryInfo = "等待連接..."
+        receivedData += "已斷開所有連接\n"
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        disconnect()
-        unregisterReceiver(usbPermissionReceiver)
+
+        Log.i(TAG, "Activity destroying...")
+
+        // 清理所有訂閱
+        compositeDisposable.dispose()
+
+        // 停止 MAVSDK (使用 MavsdkEventQueue)
+        MavsdkEventQueue.executor().execute {
+            drone?.dispose()
+            mavsdkServer?.stop()
+        }
+
+        // 停止 UDP Bridge
+        udpBridge?.stop()
+
+        // 關閉 USB Serial
+        try {
+            usbSerialPort?.close()
+        } catch (ignored: IOException) {
+        }
+
+        // 取消註冊廣播接收器
+        try {
+            unregisterReceiver(usbPermissionReceiver)
+        } catch (e: IllegalArgumentException) {
+            // Receiver already unregistered
+        }
     }
 }
 
+// ========== UI Composable ==========
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun UsbSerialScreen(
     modifier: Modifier = Modifier,
     connectionStatus: String,
-    deviceInfo: String,
     receivedData: String,
+    availableDevices: List<UsbDeviceInfo>,
+    selectedDevice: UsbDeviceInfo?,
+    serialParams: SerialParameters,
+    telemetryInfo: String,
+    mavsdkStatus: String,
+    onRefreshDevices: () -> Unit,
+    onSelectDevice: (UsbDeviceInfo) -> Unit,
+    onUpdateParams: (SerialParameters) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onSend: (String) -> Unit,
-    onClear: () -> Unit
+    onClear: () -> Unit,
+    onArm: () -> Unit,
+    onDisarm: () -> Unit,
+    onTakeoff: () -> Unit,
+    onLand: () -> Unit,
+    onClearTelemetry: () -> Unit,
 ) {
     var messageText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
 
+    // 下拉選單狀態
+    var baudRateExpanded by remember { mutableStateOf(false) }
+    var dataBitsExpanded by remember { mutableStateOf(false) }
+    var parityExpanded by remember { mutableStateOf(false) }
+    var deviceExpanded by remember { mutableStateOf(false) }
+
+    val baudRates = listOf(9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600)
+    val dataBitsList = listOf(5, 6, 7, 8)
+    val parityList = mapOf(
+        "None" to UsbSerialPort.PARITY_NONE,
+        "Odd" to UsbSerialPort.PARITY_ODD,
+        "Even" to UsbSerialPort.PARITY_EVEN
+    )
+
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(16.dp),
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 標題
         Text(
-            text = "USB Serial Terminal",
+            text = "MAVSDK Serial Bridge",
             style = MaterialTheme.typography.headlineMedium
         )
 
-        // 設備資訊卡片
+        // 設備選擇區域
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
@@ -251,15 +700,192 @@ fun UsbSerialScreen(
             )
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "USB 設備",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    IconButton(onClick = onRefreshDevices) {
+                        Text("🔄")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 設備下拉選單
+                ExposedDropdownMenuBox(
+                    expanded = deviceExpanded,
+                    onExpandedChange = { deviceExpanded = it }
+                ) {
+                    OutlinedTextField(
+                        value = selectedDevice?.let { "${it.name} (${it.vid}:${it.pid})" } ?: "選擇設備",
+                        onValueChange = {},
+                        readOnly = true,
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceExpanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(),
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                    )
+
+                    ExposedDropdownMenu(
+                        expanded = deviceExpanded,
+                        onDismissRequest = { deviceExpanded = false }
+                    ) {
+                        if (availableDevices.isEmpty()) {
+                            DropdownMenuItem(
+                                text = { Text("無可用設備") },
+                                onClick = { }
+                            )
+                        } else {
+                            availableDevices.forEach { device ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(device.name)
+                                            Text(
+                                                "VID: ${device.vid} PID: ${device.pid}",
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        onSelectDevice(device)
+                                        deviceExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 串口參數設定
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = "設備資訊",
+                    text = "串口參數",
                     style = MaterialTheme.typography.titleMedium
                 )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // 波特率選擇
+                ExposedDropdownMenuBox(
+                    expanded = baudRateExpanded,
+                    onExpandedChange = { baudRateExpanded = it }
+                ) {
+                    OutlinedTextField(
+                        value = "${serialParams.baudRate}",
+                        onValueChange = {},
+                        readOnly = true,
+                        label = { Text("波特率 (Baud Rate)") },
+                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = baudRateExpanded) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .menuAnchor(),
+                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                    )
+
+                    ExposedDropdownMenu(
+                        expanded = baudRateExpanded,
+                        onDismissRequest = { baudRateExpanded = false }
+                    ) {
+                        baudRates.forEach { rate ->
+                            DropdownMenuItem(
+                                text = { Text("$rate") },
+                                onClick = {
+                                    onUpdateParams(serialParams.copy(baudRate = rate))
+                                    baudRateExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = deviceInfo,
-                    style = MaterialTheme.typography.bodyMedium
-                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    // 資料位元
+                    ExposedDropdownMenuBox(
+                        expanded = dataBitsExpanded,
+                        onExpandedChange = { dataBitsExpanded = it },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        OutlinedTextField(
+                            value = "${serialParams.dataBits}",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("資料位元") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dataBitsExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(),
+                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        )
+
+                        ExposedDropdownMenu(
+                            expanded = dataBitsExpanded,
+                            onDismissRequest = { dataBitsExpanded = false }
+                        ) {
+                            dataBitsList.forEach { bits ->
+                                DropdownMenuItem(
+                                    text = { Text("$bits") },
+                                    onClick = {
+                                        onUpdateParams(serialParams.copy(dataBits = bits))
+                                        dataBitsExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    // 校驗位
+                    ExposedDropdownMenuBox(
+                        expanded = parityExpanded,
+                        onExpandedChange = { parityExpanded = it },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        OutlinedTextField(
+                            value = parityList.entries.find { it.value == serialParams.parity }?.key ?: "None",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("校驗位") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = parityExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(),
+                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        )
+
+                        ExposedDropdownMenu(
+                            expanded = parityExpanded,
+                            onDismissRequest = { parityExpanded = false }
+                        ) {
+                            parityList.forEach { (name, value) ->
+                                DropdownMenuItem(
+                                    text = { Text(name) },
+                                    onClick = {
+                                        onUpdateParams(serialParams.copy(parity = value))
+                                        parityExpanded = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -267,18 +893,27 @@ fun UsbSerialScreen(
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
-                containerColor = if (connectionStatus.contains("已連接")) {
-                    MaterialTheme.colorScheme.primaryContainer
-                } else {
-                    MaterialTheme.colorScheme.errorContainer
+                containerColor = when {
+                    connectionStatus.contains("已連接") && mavsdkStatus.contains("已連接") ->
+                        MaterialTheme.colorScheme.primaryContainer
+                    connectionStatus.contains("已連接") ->
+                        MaterialTheme.colorScheme.tertiaryContainer
+                    else ->
+                        MaterialTheme.colorScheme.errorContainer
                 }
             )
         ) {
-            Text(
-                text = "狀態: $connectionStatus",
-                modifier = Modifier.padding(16.dp),
-                style = MaterialTheme.typography.bodyLarge
-            )
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "🔌 USB: $connectionStatus",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "📡 MAVSDK: $mavsdkStatus",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
         }
 
         // 連接/斷開按鈕
@@ -304,11 +939,122 @@ fun UsbSerialScreen(
             }
         }
 
+        // MAVLink 遙測資訊
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📊 MAVLink 遙測",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    TextButton(onClick = {
+                        // 需要在 MainActivity 中添加清除遙測的函數
+                        // 暫時可以用 onClear 或新增一個 onClearTelemetry callback
+                    }) {
+                        Text("清除")
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(200.dp)
+                ) {
+                    Text(
+                        text = telemetryInfo,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
+
+        // 飛控控制按鈕
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer
+            )
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = "🎮 飛控控制",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onArm,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary
+                        )
+                    ) {
+                        Text("🔓 ARM")
+                    }
+
+                    Button(
+                        onClick = onDisarm,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondary
+                        )
+                    ) {
+                        Text("🔒 DISARM")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onTakeoff,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.tertiary
+                        )
+                    ) {
+                        Text("🛫 起飛")
+                    }
+
+                    Button(
+                        onClick = onLand,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error
+                        )
+                    ) {
+                        Text("🛬 降落")
+                    }
+                }
+            }
+        }
+
         // 發送訊息區域
         OutlinedTextField(
             value = messageText,
             onValueChange = { messageText = it },
-            label = { Text("輸入訊息") },
+            label = { Text("輸入訊息 (Raw Data)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
@@ -325,14 +1071,14 @@ fun UsbSerialScreen(
             Text("發送")
         }
 
-        // 接收資料顯示區域
+        // 日誌顯示區域
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "接收資料",
+                text = "📋 日誌",
                 style = MaterialTheme.typography.titleMedium
             )
             TextButton(onClick = onClear) {
@@ -343,7 +1089,7 @@ fun UsbSerialScreen(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
+                .height(150.dp)
         ) {
             Text(
                 text = receivedData.ifEmpty { "等待資料..." },
@@ -354,5 +1100,109 @@ fun UsbSerialScreen(
                 style = MaterialTheme.typography.bodySmall
             )
         }
+    }
+}
+
+// ========== Preview ==========
+
+@Preview(showBackground = true, showSystemUi = true)
+@Composable
+fun UsbSerialScreenPreview() {
+    MavSDKSerialTheme {
+        UsbSerialScreen(
+            connectionStatus = "未連接",
+            receivedData = "USB Serial 已連接\nUDP Bridge 已啟動\n",
+            availableDevices = listOf(
+                UsbDeviceInfo(
+                    device = null,
+                    driver = null,
+                    name = "/dev/bus/usb/001/002",
+                    vid = "0x1234",
+                    pid = "0x5678"
+                )
+            ),
+            selectedDevice = null,
+            serialParams = SerialParameters(),
+            telemetryInfo = "等待連接...",
+            mavsdkStatus = "MAVSDK 未啟動",
+            onRefreshDevices = {},
+            onSelectDevice = {},
+            onUpdateParams = {},
+            onConnect = {},
+            onDisconnect = {},
+            onSend = {},
+            onClear = {},
+            onArm = {},
+            onDisarm = {},
+            onTakeoff = {},
+            onLand = {},
+            onClearTelemetry = {}
+        )
+    }
+}
+
+@Preview(showBackground = true)
+@Composable
+fun UsbSerialScreenConnectedPreview() {
+    MavSDKSerialTheme {
+        UsbSerialScreen(
+            connectionStatus = "已連接 (57600 8N1)",
+            receivedData = "USB Serial 已連接\nUDP Bridge 已啟動\nMAVSDK Server 已啟動\n✅ ARM 命令已發送\n",
+            availableDevices = listOf(
+                UsbDeviceInfo(
+                    device = null,
+                    driver = null,
+                    name = "/dev/bus/usb/001/002",
+                    vid = "0x1234",
+                    pid = "0x5678"
+                )
+            ),
+            selectedDevice = UsbDeviceInfo(
+                device = null,
+                driver = null,
+                name = "/dev/bus/usb/001/002",
+                vid = "0x1234",
+                pid = "0x5678"
+            ),
+            serialParams = SerialParameters(baudRate = 57600),
+            telemetryInfo = """
+                📍 位置資訊
+                緯度: 25.123456°
+                經度: 121.654321°
+                絕對高度: 150.5 m
+                相對高度: 10.2 m
+                
+                🔋 電池: 85%
+                電壓: 11.8 V
+                
+                ✈️ 飛行模式: HOLD
+                🔐 Armed: 是
+                
+                🛰️ GPS: 12 顆衛星
+                Fix: FIX_3D
+                
+                🎯 姿態
+                Roll: 1.2°
+                Pitch: -0.5°
+                Yaw: 45.3°
+                
+                🚀 速度
+                地速: 0.0 m/s
+                垂直: 0.0 m/s
+            """.trimIndent(),
+            mavsdkStatus = "✅ 已連接到飛控",
+            onRefreshDevices = {},
+            onSelectDevice = {},
+            onUpdateParams = {},
+            onConnect = {},
+            onDisconnect = {},
+            onSend = {},
+            onClear = {},
+            onArm = {},
+            onDisarm = {},
+            onTakeoff = {},
+            onLand = {},
+            onClearTelemetry = {}
+        )
     }
 }
