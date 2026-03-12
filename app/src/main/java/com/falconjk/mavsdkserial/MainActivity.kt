@@ -35,6 +35,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -44,6 +47,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.falconjk.mavsdkserial.ui.theme.MavSDKSerialTheme
@@ -60,11 +65,23 @@ import io.reactivex.disposables.CompositeDisposable
 import io.reactivex.schedulers.Schedulers
 import java.io.IOException
 
+// ========== 連接模式 ==========
+
+enum class ConnectionMode {
+    USB_SERIAL,
+    UDP_DIRECT
+}
+
 data class SerialParameters(
     val baudRate: Int = 57600,
     val dataBits: Int = 8,
     val stopBits: Int = UsbSerialPort.STOPBITS_1,
     val parity: Int = UsbSerialPort.PARITY_NONE
+)
+
+data class UdpParameters(
+    val remoteHost: String = "192.168.1.1",
+    val remotePort: Int = 14550
 )
 
 data class UsbDeviceInfo(
@@ -89,11 +106,13 @@ class MainActivity : ComponentActivity() {
     private val compositeDisposable = CompositeDisposable()
 
     // UI 狀態
+    private var connectionMode by mutableStateOf(ConnectionMode.USB_SERIAL)
     private var connectionStatus by mutableStateOf("未連接")
     private var receivedData by mutableStateOf("")
     private var availableDevices by mutableStateOf<List<UsbDeviceInfo>>(emptyList())
     private var selectedDevice by mutableStateOf<UsbDeviceInfo?>(null)
     private var serialParams by mutableStateOf(SerialParameters())
+    private var udpParams by mutableStateOf(UdpParameters())
     private var telemetryInfo by mutableStateOf("等待連接...")
     private var mavsdkStatus by mutableStateOf("MAVSDK 未啟動")
 
@@ -155,16 +174,20 @@ class MainActivity : ComponentActivity() {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     UsbSerialScreen(
                         modifier = Modifier.padding(innerPadding),
+                        connectionMode = connectionMode,
                         connectionStatus = connectionStatus,
                         receivedData = receivedData,
                         availableDevices = availableDevices,
                         selectedDevice = selectedDevice,
                         serialParams = serialParams,
+                        udpParams = udpParams,
                         telemetryInfo = telemetryInfo,
                         mavsdkStatus = mavsdkStatus,
+                        onConnectionModeChange = { connectionMode = it },
                         onRefreshDevices = { refreshDeviceList() },
                         onSelectDevice = { selectedDevice = it },
                         onUpdateParams = { serialParams = it },
+                        onUpdateUdpParams = { udpParams = it },
                         onConnect = { connectToSelectedDevice() },
                         onDisconnect = { disconnect() },
                         onSend = { message -> sendData(message) },
@@ -219,6 +242,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun connectToSelectedDevice() {
+        when (connectionMode) {
+            ConnectionMode.USB_SERIAL -> connectViaUsbSerial()
+            ConnectionMode.UDP_DIRECT -> connectViaUdpDirect()
+        }
+    }
+
+    // ========== USB Serial 連接 ==========
+
+    private fun connectViaUsbSerial() {
         val deviceInfo = selectedDevice
         if (deviceInfo == null) {
             connectionStatus = "請先選擇設備"
@@ -282,8 +314,8 @@ class MainActivity : ComponentActivity() {
             receivedData += "USB Serial 已連接\n"
             receivedData += "UDP Bridge 已啟動 (Port: $LOCAL_UDP_PORT)\n"
 
-            // 啟動 MAVSDK
-            initMavsdk()
+            // 啟動 MAVSDK (監聽本地 Bridge 轉發的 UDP)
+            initMavsdk("udp://:$MAVSDK_SERVER_PORT")
 
         } catch (e: IOException) {
             connectionStatus = "連接失敗: ${e.message}"
@@ -291,23 +323,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ========== UDP Direct 連接 ==========
+
+    private fun connectViaUdpDirect() {
+        val host = udpParams.remoteHost.trim()
+        val port = udpParams.remotePort
+
+        if (host.isEmpty()) {
+            connectionStatus = "請輸入遠端 IP 地址"
+            return
+        }
+
+        connectionStatus = "UDP 連接中..."
+        receivedData += "正在建立 UDP 直連...\n"
+        receivedData += "目標: udp://$host:$port\n"
+
+        // UDP 直連模式：MAVSDK Server 直接連接遠端地址
+        val systemAddress = "udp://$host:$port"
+        initMavsdk(systemAddress)
+    }
+
+    // ========== MAVSDK 初始化 ==========
+
     /**
      * 使用 MavsdkEventQueue 初始化 MAVSDK (官方推薦方式)
+     * @param systemAddress MAVLink 系統地址，例如 "udp://:14550" 或 "udp://192.168.1.1:14550"
      */
-    private fun initMavsdk() {
+    private fun initMavsdk(systemAddress: String) {
         mavsdkStatus = "MAVSDK 啟動中..."
         receivedData += "正在啟動 MAVSDK Server...\n"
 
         mavsdkServer = MavsdkServer()
 
-
-        // 使用 MavsdkEventQueue.executor() 運行 MavsdkServer (官方推薦)
         MavsdkEventQueue.executor().execute {
             try {
                 Log.i(TAG, "Creating MavsdkServer...")
-
-//                 運行 Server (這會阻塞直到發現系統)
-                val systemAddress = "udp://:$MAVSDK_SERVER_PORT"
                 Log.i(TAG, "Starting MavsdkServer with address: $systemAddress")
 
                 val serverPort = mavsdkServer?.run(systemAddress, 50051)
@@ -315,14 +365,12 @@ class MainActivity : ComponentActivity() {
                 if (serverPort != null && serverPort > 0) {
                     Log.i(TAG, "MavsdkServer started on gRPC port: $serverPort")
 
-                    // 切換到主線程更新 UI
                     runOnUiThread {
                         mavsdkStatus = "MAVSDK Server 運行中 (gRPC: $serverPort)"
                         receivedData += "MAVSDK Server 已啟動 (gRPC Port: $serverPort)\n"
-                        receivedData += "監聽 MAVLink: udp://:$MAVSDK_SERVER_PORT\n"
+                        receivedData += "監聽 MAVLink: $systemAddress\n"
                     }
 
-                    // 創建 MAVSDK System 並訂閱遙測
                     createMavsdkSystemAndSubscribe(serverPort)
                 } else {
                     Log.e(TAG, "MavsdkServer returned invalid port: $serverPort")
@@ -347,7 +395,6 @@ class MainActivity : ComponentActivity() {
     private fun createMavsdkSystemAndSubscribe(serverPort: Int) {
         val systemDisposable = Single.fromCallable {
             Log.i(TAG, "Creating MAVSDK System...")
-            // 創建 MAVSDK System 連接到 gRPC Server
             System("127.0.0.1", serverPort)
         }
             .subscribeOn(Schedulers.io())
@@ -356,8 +403,6 @@ class MainActivity : ComponentActivity() {
                 drone = system
                 receivedData += "MAVSDK System 已創建\n"
                 Log.i(TAG, "MAVSDK System created successfully")
-
-                // 開始監聽遙測數據
                 startTelemetrySubscriptions()
             }, { error ->
                 Log.e(TAG, "Failed to create MAVSDK System", error)
@@ -375,7 +420,6 @@ class MainActivity : ComponentActivity() {
         drone?.let { system ->
             Log.i(TAG, "Starting telemetry subscriptions...")
 
-            // 訂閱連接狀態
             val connectionStateDisposable = system.core.connectionState
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -392,7 +436,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(connectionStateDisposable)
 
-            // 訂閱位置
             val positionDisposable = system.telemetry.position
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -409,7 +452,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(positionDisposable)
 
-            // 訂閱電池狀態
             val batteryDisposable = system.telemetry.battery
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -421,7 +463,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(batteryDisposable)
 
-            // 訂閱飛行模式
             val flightModeDisposable = system.telemetry.flightMode
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -432,7 +473,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(flightModeDisposable)
 
-            // 訂閱 Armed 狀態
             val armedDisposable = system.telemetry.armed
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -443,7 +483,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(armedDisposable)
 
-            // 訂閱 GPS 資訊
             val gpsInfoDisposable = system.telemetry.gpsInfo
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -455,7 +494,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(gpsInfoDisposable)
 
-            // 訂閱姿態
             val attitudeDisposable = system.telemetry.attitudeEuler
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -469,7 +507,6 @@ class MainActivity : ComponentActivity() {
                 })
             compositeDisposable.add(attitudeDisposable)
 
-            // 訂閱速度
             val velocityDisposable = system.telemetry.velocityNed
                 .subscribeOn(Schedulers.io())
                 .observeOn(AndroidSchedulers.mainThread())
@@ -517,7 +554,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun takeoff() {
-        // 先設置起飛高度，再起飛
         drone?.action?.setTakeoffAltitude(2.5f)
             ?.andThen(drone?.action?.takeoff() ?: Completable.error(RuntimeException("System not available")))
             ?.subscribeOn(Schedulers.io())
@@ -545,6 +581,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sendData(message: String) {
+        if (connectionMode == ConnectionMode.UDP_DIRECT) {
+            receivedData += "⚠️ UDP 直連模式下請透過 MAVSDK 發送指令\n"
+            return
+        }
+
         if (usbSerialPort == null) {
             connectionStatus = "未連接設備"
             return
@@ -569,10 +610,8 @@ class MainActivity : ComponentActivity() {
     private fun disconnect() {
         Log.i(TAG, "Disconnecting...")
 
-        // 清理所有訂閱
         compositeDisposable.clear()
 
-        // 使用 MavsdkEventQueue 停止 Server
         MavsdkEventQueue.executor().execute {
             try {
                 drone?.dispose()
@@ -587,11 +626,9 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        // 停止 UDP Bridge
         udpBridge?.stop()
         udpBridge = null
 
-        // 關閉 USB Serial
         try {
             usbSerialPort?.close()
         } catch (ignored: IOException) {
@@ -609,25 +646,20 @@ class MainActivity : ComponentActivity() {
 
         Log.i(TAG, "Activity destroying...")
 
-        // 清理所有訂閱
         compositeDisposable.dispose()
 
-        // 停止 MAVSDK (使用 MavsdkEventQueue)
         MavsdkEventQueue.executor().execute {
             drone?.dispose()
             mavsdkServer?.stop()
         }
 
-        // 停止 UDP Bridge
         udpBridge?.stop()
 
-        // 關閉 USB Serial
         try {
             usbSerialPort?.close()
         } catch (ignored: IOException) {
         }
 
-        // 取消註冊廣播接收器
         try {
             unregisterReceiver(usbPermissionReceiver)
         } catch (e: IllegalArgumentException) {
@@ -642,16 +674,20 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun UsbSerialScreen(
     modifier: Modifier = Modifier,
+    connectionMode: ConnectionMode,
     connectionStatus: String,
     receivedData: String,
     availableDevices: List<UsbDeviceInfo>,
     selectedDevice: UsbDeviceInfo?,
     serialParams: SerialParameters,
+    udpParams: UdpParameters,
     telemetryInfo: String,
     mavsdkStatus: String,
+    onConnectionModeChange: (ConnectionMode) -> Unit,
     onRefreshDevices: () -> Unit,
     onSelectDevice: (UsbDeviceInfo) -> Unit,
     onUpdateParams: (SerialParameters) -> Unit,
+    onUpdateUdpParams: (UdpParameters) -> Unit,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onSend: (String) -> Unit,
@@ -665,7 +701,6 @@ fun UsbSerialScreen(
     var messageText by remember { mutableStateOf("") }
     val scrollState = rememberScrollState()
 
-    // 下拉選單狀態
     var baudRateExpanded by remember { mutableStateOf(false) }
     var dataBitsExpanded by remember { mutableStateOf(false) }
     var parityExpanded by remember { mutableStateOf(false) }
@@ -692,72 +727,229 @@ fun UsbSerialScreen(
             style = MaterialTheme.typography.headlineMedium
         )
 
-        // 設備選擇區域
+        // ===== 連接模式選擇 =====
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer
+                containerColor = MaterialTheme.colorScheme.primaryContainer
             )
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "USB 設備",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    IconButton(onClick = onRefreshDevices) {
-                        Text("🔄")
+                Text(
+                    text = "連接模式",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                    SegmentedButton(
+                        selected = connectionMode == ConnectionMode.USB_SERIAL,
+                        onClick = { onConnectionModeChange(ConnectionMode.USB_SERIAL) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+                    ) {
+                        Text("🔌 USB Serial")
+                    }
+                    SegmentedButton(
+                        selected = connectionMode == ConnectionMode.UDP_DIRECT,
+                        onClick = { onConnectionModeChange(ConnectionMode.UDP_DIRECT) },
+                        shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+                    ) {
+                        Text("📡 UDP 直連")
                     }
                 }
+            }
+        }
 
-                Spacer(modifier = Modifier.height(8.dp))
+        // ===== USB Serial 設定區塊 =====
+        if (connectionMode == ConnectionMode.USB_SERIAL) {
 
-                // 設備下拉選單
-                ExposedDropdownMenuBox(
-                    expanded = deviceExpanded,
-                    onExpandedChange = { deviceExpanded = it }
-                ) {
-                    OutlinedTextField(
-                        value = selectedDevice?.let { "${it.name} (${it.vid}:${it.pid})" } ?: "選擇設備",
-                        onValueChange = {},
-                        readOnly = true,
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(),
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                    )
-
-                    ExposedDropdownMenu(
-                        expanded = deviceExpanded,
-                        onDismissRequest = { deviceExpanded = false }
+            // 設備選擇
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (availableDevices.isEmpty()) {
-                            DropdownMenuItem(
-                                text = { Text("無可用設備") },
-                                onClick = { }
-                            )
-                        } else {
-                            availableDevices.forEach { device ->
+                        Text(
+                            text = "USB 設備",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        IconButton(onClick = onRefreshDevices) {
+                            Text("🔄")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    ExposedDropdownMenuBox(
+                        expanded = deviceExpanded,
+                        onExpandedChange = { deviceExpanded = it }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedDevice?.let { "${it.name} (${it.vid}:${it.pid})" } ?: "選擇設備",
+                            onValueChange = {},
+                            readOnly = true,
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = deviceExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(),
+                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        )
+
+                        ExposedDropdownMenu(
+                            expanded = deviceExpanded,
+                            onDismissRequest = { deviceExpanded = false }
+                        ) {
+                            if (availableDevices.isEmpty()) {
                                 DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(device.name)
-                                            Text(
-                                                "VID: ${device.vid} PID: ${device.pid}",
-                                                style = MaterialTheme.typography.bodySmall
-                                            )
+                                    text = { Text("無可用設備") },
+                                    onClick = { }
+                                )
+                            } else {
+                                availableDevices.forEach { device ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(device.name)
+                                                Text(
+                                                    "VID: ${device.vid} PID: ${device.pid}",
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            onSelectDevice(device)
+                                            deviceExpanded = false
                                         }
-                                    },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 串口參數設定
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                )
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "串口參數",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    ExposedDropdownMenuBox(
+                        expanded = baudRateExpanded,
+                        onExpandedChange = { baudRateExpanded = it }
+                    ) {
+                        OutlinedTextField(
+                            value = "${serialParams.baudRate}",
+                            onValueChange = {},
+                            readOnly = true,
+                            label = { Text("波特率 (Baud Rate)") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = baudRateExpanded) },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(),
+                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        )
+
+                        ExposedDropdownMenu(
+                            expanded = baudRateExpanded,
+                            onDismissRequest = { baudRateExpanded = false }
+                        ) {
+                            baudRates.forEach { rate ->
+                                DropdownMenuItem(
+                                    text = { Text("$rate") },
                                     onClick = {
-                                        onSelectDevice(device)
-                                        deviceExpanded = false
+                                        onUpdateParams(serialParams.copy(baudRate = rate))
+                                        baudRateExpanded = false
                                     }
                                 )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ExposedDropdownMenuBox(
+                            expanded = dataBitsExpanded,
+                            onExpandedChange = { dataBitsExpanded = it },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            OutlinedTextField(
+                                value = "${serialParams.dataBits}",
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("資料位元") },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dataBitsExpanded) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .menuAnchor(),
+                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                            )
+
+                            ExposedDropdownMenu(
+                                expanded = dataBitsExpanded,
+                                onDismissRequest = { dataBitsExpanded = false }
+                            ) {
+                                dataBitsList.forEach { bits ->
+                                    DropdownMenuItem(
+                                        text = { Text("$bits") },
+                                        onClick = {
+                                            onUpdateParams(serialParams.copy(dataBits = bits))
+                                            dataBitsExpanded = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        ExposedDropdownMenuBox(
+                            expanded = parityExpanded,
+                            onExpandedChange = { parityExpanded = it },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            OutlinedTextField(
+                                value = parityList.entries.find { it.value == serialParams.parity }?.key ?: "None",
+                                onValueChange = {},
+                                readOnly = true,
+                                label = { Text("校驗位") },
+                                trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = parityExpanded) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .menuAnchor(),
+                                colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                            )
+
+                            ExposedDropdownMenu(
+                                expanded = parityExpanded,
+                                onDismissRequest = { parityExpanded = false }
+                            ) {
+                                parityList.forEach { (name, value) ->
+                                    DropdownMenuItem(
+                                        text = { Text(name) },
+                                        onClick = {
+                                            onUpdateParams(serialParams.copy(parity = value))
+                                            parityExpanded = false
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -765,126 +957,56 @@ fun UsbSerialScreen(
             }
         }
 
-        // 串口參數設定
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(
-                containerColor = MaterialTheme.colorScheme.tertiaryContainer
-            )
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Text(
-                    text = "串口參數",
-                    style = MaterialTheme.typography.titleMedium
+        // ===== UDP 直連設定區塊 =====
+        if (connectionMode == ConnectionMode.UDP_DIRECT) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.tertiaryContainer
                 )
-                Spacer(modifier = Modifier.height(12.dp))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "UDP 連接設定",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                // 波特率選擇
-                ExposedDropdownMenuBox(
-                    expanded = baudRateExpanded,
-                    onExpandedChange = { baudRateExpanded = it }
-                ) {
+                    // 遠端 IP 輸入
                     OutlinedTextField(
-                        value = "${serialParams.baudRate}",
-                        onValueChange = {},
-                        readOnly = true,
-                        label = { Text("波特率 (Baud Rate)") },
-                        trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = baudRateExpanded) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .menuAnchor(),
-                        colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
+                        value = udpParams.remoteHost,
+                        onValueChange = { onUpdateUdpParams(udpParams.copy(remoteHost = it)) },
+                        label = { Text("遠端 IP 地址") },
+                        placeholder = { Text("例如: 192.168.1.1") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth()
                     )
 
-                    ExposedDropdownMenu(
-                        expanded = baudRateExpanded,
-                        onDismissRequest = { baudRateExpanded = false }
-                    ) {
-                        baudRates.forEach { rate ->
-                            DropdownMenuItem(
-                                text = { Text("$rate") },
-                                onClick = {
-                                    onUpdateParams(serialParams.copy(baudRate = rate))
-                                    baudRateExpanded = false
-                                }
-                            )
-                        }
-                    }
-                }
+                    Spacer(modifier = Modifier.height(8.dp))
 
-                Spacer(modifier = Modifier.height(8.dp))
+                    // 遠端 Port 輸入
+                    OutlinedTextField(
+                        value = udpParams.remotePort.toString(),
+                        onValueChange = { value ->
+                            val port = value.toIntOrNull() ?: udpParams.remotePort
+                            onUpdateUdpParams(udpParams.copy(remotePort = port))
+                        },
+                        label = { Text("遠端 Port") },
+                        placeholder = { Text("例如: 14550") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    // 資料位元
-                    ExposedDropdownMenuBox(
-                        expanded = dataBitsExpanded,
-                        onExpandedChange = { dataBitsExpanded = it },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        OutlinedTextField(
-                            value = "${serialParams.dataBits}",
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("資料位元") },
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = dataBitsExpanded) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(),
-                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                        )
+                    Spacer(modifier = Modifier.height(8.dp))
 
-                        ExposedDropdownMenu(
-                            expanded = dataBitsExpanded,
-                            onDismissRequest = { dataBitsExpanded = false }
-                        ) {
-                            dataBitsList.forEach { bits ->
-                                DropdownMenuItem(
-                                    text = { Text("$bits") },
-                                    onClick = {
-                                        onUpdateParams(serialParams.copy(dataBits = bits))
-                                        dataBitsExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-
-                    // 校驗位
-                    ExposedDropdownMenuBox(
-                        expanded = parityExpanded,
-                        onExpandedChange = { parityExpanded = it },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        OutlinedTextField(
-                            value = parityList.entries.find { it.value == serialParams.parity }?.key ?: "None",
-                            onValueChange = {},
-                            readOnly = true,
-                            label = { Text("校驗位") },
-                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = parityExpanded) },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .menuAnchor(),
-                            colors = ExposedDropdownMenuDefaults.outlinedTextFieldColors()
-                        )
-
-                        ExposedDropdownMenu(
-                            expanded = parityExpanded,
-                            onDismissRequest = { parityExpanded = false }
-                        ) {
-                            parityList.forEach { (name, value) ->
-                                DropdownMenuItem(
-                                    text = { Text(name) },
-                                    onClick = {
-                                        onUpdateParams(serialParams.copy(parity = value))
-                                        parityExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
+                    // 顯示組合後的地址
+                    Text(
+                        text = "MAVLink 地址: udp://${udpParams.remoteHost}:${udpParams.remotePort}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.7f)
+                    )
                 }
             }
         }
@@ -896,7 +1018,7 @@ fun UsbSerialScreen(
                 containerColor = when {
                     connectionStatus.contains("已連接") && mavsdkStatus.contains("已連接") ->
                         MaterialTheme.colorScheme.primaryContainer
-                    connectionStatus.contains("已連接") ->
+                    connectionStatus.contains("已連接") || connectionStatus.contains("UDP 連接") ->
                         MaterialTheme.colorScheme.tertiaryContainer
                     else ->
                         MaterialTheme.colorScheme.errorContainer
@@ -925,7 +1047,7 @@ fun UsbSerialScreen(
                 onClick = onConnect,
                 modifier = Modifier.weight(1f)
             ) {
-                Text("連接設備")
+                Text(if (connectionMode == ConnectionMode.UDP_DIRECT) "UDP 連接" else "連接設備")
             }
 
             Button(
@@ -956,10 +1078,7 @@ fun UsbSerialScreen(
                         text = "📊 MAVLink 遙測",
                         style = MaterialTheme.typography.titleMedium
                     )
-                    TextButton(onClick = {
-                        // 需要在 MainActivity 中添加清除遙測的函數
-                        // 暫時可以用 onClear 或新增一個 onClearTelemetry callback
-                    }) {
+                    TextButton(onClick = onClearTelemetry) {
                         Text("清除")
                     }
                 }
@@ -980,7 +1099,6 @@ fun UsbSerialScreen(
                 }
             }
         }
-
 
         // 飛控控制按鈕
         Card(
@@ -1050,25 +1168,27 @@ fun UsbSerialScreen(
             }
         }
 
-        // 發送訊息區域
-        OutlinedTextField(
-            value = messageText,
-            onValueChange = { messageText = it },
-            label = { Text("輸入訊息 (Raw Data)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
+        // 發送訊息區域 (僅 USB 模式顯示)
+        if (connectionMode == ConnectionMode.USB_SERIAL) {
+            OutlinedTextField(
+                value = messageText,
+                onValueChange = { messageText = it },
+                label = { Text("輸入訊息 (Raw Data)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
 
-        Button(
-            onClick = {
-                if (messageText.isNotEmpty()) {
-                    onSend(messageText)
-                    messageText = ""
-                }
-            },
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Text("發送")
+            Button(
+                onClick = {
+                    if (messageText.isNotEmpty()) {
+                        onSend(messageText)
+                        messageText = ""
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("發送")
+            }
         }
 
         // 日誌顯示區域
@@ -1100,109 +1220,5 @@ fun UsbSerialScreen(
                 style = MaterialTheme.typography.bodySmall
             )
         }
-    }
-}
-
-// ========== Preview ==========
-
-@Preview(showBackground = true, showSystemUi = true)
-@Composable
-fun UsbSerialScreenPreview() {
-    MavSDKSerialTheme {
-        UsbSerialScreen(
-            connectionStatus = "未連接",
-            receivedData = "USB Serial 已連接\nUDP Bridge 已啟動\n",
-            availableDevices = listOf(
-                UsbDeviceInfo(
-                    device = null,
-                    driver = null,
-                    name = "/dev/bus/usb/001/002",
-                    vid = "0x1234",
-                    pid = "0x5678"
-                )
-            ),
-            selectedDevice = null,
-            serialParams = SerialParameters(),
-            telemetryInfo = "等待連接...",
-            mavsdkStatus = "MAVSDK 未啟動",
-            onRefreshDevices = {},
-            onSelectDevice = {},
-            onUpdateParams = {},
-            onConnect = {},
-            onDisconnect = {},
-            onSend = {},
-            onClear = {},
-            onArm = {},
-            onDisarm = {},
-            onTakeoff = {},
-            onLand = {},
-            onClearTelemetry = {}
-        )
-    }
-}
-
-@Preview(showBackground = true)
-@Composable
-fun UsbSerialScreenConnectedPreview() {
-    MavSDKSerialTheme {
-        UsbSerialScreen(
-            connectionStatus = "已連接 (57600 8N1)",
-            receivedData = "USB Serial 已連接\nUDP Bridge 已啟動\nMAVSDK Server 已啟動\n✅ ARM 命令已發送\n",
-            availableDevices = listOf(
-                UsbDeviceInfo(
-                    device = null,
-                    driver = null,
-                    name = "/dev/bus/usb/001/002",
-                    vid = "0x1234",
-                    pid = "0x5678"
-                )
-            ),
-            selectedDevice = UsbDeviceInfo(
-                device = null,
-                driver = null,
-                name = "/dev/bus/usb/001/002",
-                vid = "0x1234",
-                pid = "0x5678"
-            ),
-            serialParams = SerialParameters(baudRate = 57600),
-            telemetryInfo = """
-                📍 位置資訊
-                緯度: 25.123456°
-                經度: 121.654321°
-                絕對高度: 150.5 m
-                相對高度: 10.2 m
-                
-                🔋 電池: 85%
-                電壓: 11.8 V
-                
-                ✈️ 飛行模式: HOLD
-                🔐 Armed: 是
-                
-                🛰️ GPS: 12 顆衛星
-                Fix: FIX_3D
-                
-                🎯 姿態
-                Roll: 1.2°
-                Pitch: -0.5°
-                Yaw: 45.3°
-                
-                🚀 速度
-                地速: 0.0 m/s
-                垂直: 0.0 m/s
-            """.trimIndent(),
-            mavsdkStatus = "✅ 已連接到飛控",
-            onRefreshDevices = {},
-            onSelectDevice = {},
-            onUpdateParams = {},
-            onConnect = {},
-            onDisconnect = {},
-            onSend = {},
-            onClear = {},
-            onArm = {},
-            onDisarm = {},
-            onTakeoff = {},
-            onLand = {},
-            onClearTelemetry = {}
-        )
     }
 }
